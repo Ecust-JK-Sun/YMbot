@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="ymbot_d">
+    <xacro:arg name="initial_positions_file" default="initial_positions.yaml" />
+    <xacro:arg name="ymbot_urdf_file" default="ymbot_d.urdf" />
+
+    <!-- Import ymbot_d urdf file -->
+    <xacro:include filename="$(find ymbot_d_description)/urdf/$(arg ymbot_urdf_file)" />
+
+    <!-- Import control_xacro -->
+    <xacro:include filename="ymbot_d.ros2_control.xacro" />
+
+
+    <xacro:ymbot_d_ros2_control name="FakeSystem" initial_positions_file="$(arg initial_positions_file)"/>
+
+    <!-- <xacro:ymbot_d_ros2_control name="MyRealSystem" initial_positions_file="$(arg initial_positions_file)"/> -->
+
+</robot>

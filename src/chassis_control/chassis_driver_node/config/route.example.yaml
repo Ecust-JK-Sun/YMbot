@@ -1,0 +1,7 @@
+# Preview example. Replace the distances, angle and calibrated times with site measurements.
+# target is metres for drive and degrees for turn. speed is m/s or rad/s, always positive.
+# Forward and left are positive. Reverse and right are negative.
+segments:
+  - {action: drive, target: 1.0, speed: 0.10, duration: 10.0, timeout: 15.0}
+  - {action: turn, target: 90.0, speed: 0.15, duration: 10.47, timeout: 15.0}
+  - {action: drive, target: 0.5, speed: 0.10, duration: 5.0, timeout: 10.0}

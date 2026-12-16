@@ -1,0 +1,64 @@
+# This profile follows the PDO section of README.STRAT.md.
+workspace_root: /home/ymzz/YMbot_ROS2
+runtime_dir: ''  # Empty: $XDG_RUNTIME_DIR/kl6e_force_sensor or /tmp/kl6e_force_sensor_UID.
+output_dir: ft_pipeline_runs
+master: 0
+position: 0
+# Keep the confirmed 20 ms EtherCAT cycle; deliver force samples at 50 Hz.
+cycle_us: 20000
+rate_hz: 50.0
+dc_assign: 0x300
+rt_priority: 50
+lock_memory: true
+socket_path: /tmp/kl6e_pdo.sock
+master_wait_timeout_sec: 0.0  # Wait for the manually started master; never start/stop it.
+startup_timeout_sec: 10.0
+bridge_start_timeout_sec: 10.0
+data_timeout_sec: 0.5
+ethercat_command: /usr/local/bin/ethercat
+# Pin the currently confirmed installed C++ programs; do not build the recovery preview.
+acquirer_executable: /home/ymzz/YMbot_ROS2/install/kl6e_force_sensor_pdo/lib/kl6e_force_sensor_pdo/kl6e_pdo_acquirer
+publisher_executable: /home/ymzz/YMbot_ROS2/install/kl6e_force_sensor_pdo/lib/kl6e_force_sensor_pdo/kl6e_pdo_publisher
+acquirer_sha256: a8a9b1473db2845de17ca33624249e2dcd0eaac8842cc0da6455bec3b7efdb19
+publisher_sha256: 5d63690d170fcb54b290b8bad379bf36fa442f64afa5c9acad7ce2796478361f
+frame_id: sensor_frame
+topics:
+  raw: /kl6e/wrench_raw
+  filtered: /kl6e/wrench
+  aligned: /kl6e/wrench_aligned
+  model: /kl6e/wrench_model
+  compensated: /kl6e/wrench_compensated
+  base: /kl6e/wrench_compensated_base
+  zeroed: /kl6e/wrench_compensated_zeroed
+lowpass:
+  enabled: true
+  cutoff_hz: 5.0
+  reset_gap_sec: 0.5
+gravity:
+  # Hardware tare has changed the old fit's bias. Capture a stationary,
+  # no-contact reference explicitly before publishing compensated streams.
+  require_bias_capture: true
+  performance_log_enabled: true
+  performance_log_each_sample: true
+  performance_log_period_sec: 1.0
+  # 2026-11-12: base_link -> current sensor_frame, 15 poses, raw PDO measurements.
+  calibration_file: ft_calibration_data_base_link/gravity_samples_20261112_155512_435133/gravity_document_fit_20261112_163023_586642/gravity_calibration.yaml
+  fit_variant: document_fit
+  bias_output_dir: ft_bias_updates
+  mount_frame: Left_Arm_Link8
+  # Physical Left_Arm_Link8 -> sensor_frame rotation from URDF, NOT the fitted Q.
+  # RPY [3.135262933087, -0.071171096627, 3.082034060401] rad.
+  expected_mount_quaternion_xyzw: [0.029868445311122576, 0.9989154559909164, 0.004220776049191964, -0.03546791235326154]
+software_zero:
+  enabled_on_start: true
+  warmup_sec: 3.0
+  window_sec: 4.0
+  min_samples: 20
+  max_gap_sec: 0.5
+  force_std_max: 0.5
+  torque_std_max: 0.05
+  output_dir: ft_software_zero_data
+monitor:
+  enabled: true
+  output_dir: ft_monitor_data
+  stale_sec: 1.0

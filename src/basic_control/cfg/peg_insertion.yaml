@@ -1,0 +1,133 @@
+# Separate insertion task; does not change the free-admittance configuration.
+# Six-axis load monitoring; early correction begins after an axial lift.
+# Hardware tare, then capture the unloaded gravity reference before insertion.
+peg_insertion:
+  ros__parameters:
+    enable_motion: false  # Root entry requires explicit --motion, then ~/start.
+    planner_process_enabled: true
+    ik_backend: casadi
+    collision_check_enabled: false  # Preserve the user's current IK/no-collision setup.
+    performance_log_enabled: true
+    performance_log_each_sample: true
+    performance_log_period_sec: 1.0
+    enforce_timing_limits: false
+    # Low-pass filtered and gravity-compensated, expressed in TF sensor axes.
+    # The controller rotates to base_link once; moments stay at the sensor origin.
+    # Establish the current no-contact gravity reference before ~/start.
+    wrench_topic: /kl6e/wrench_compensated
+    joint_state_topic: /joint_states
+    sensor_frame: sensor_frame
+    base_frame: base_link
+    tcp_frame: left_gripper_link
+    right_tcp_frame: right_gripper_link
+    action_name: /left_arm_controller/follow_joint_trajectory
+    trajectory_topic: /left_arm_controller/joint_trajectory
+    rate_hz: 50.0
+    trajectory_horizon_sec: 0.15
+    integrate_while_planning: true
+    reuse_completed_plans: true
+    recovery_wait_for_goal_result: true
+    ready_plan_max_age_sec: 0.15
+    async_diagnostics: true
+    feedback_relative_targets: true
+    use_target_topic: false
+    hold_on_release: false  # An autonomous insertion must not stop on free-space zero force.
+
+    force_threshold_n: [0.5, 0.5, 0.5]
+    torque_threshold_nm: [0.2, 0.2, 0.2]
+    force_deadband_n: 0.3
+    torque_deadband_nm: 0.03
+    force_limits_n: [20.0, 20.0, 20.0]
+    torque_limits_nm: [2.0, 2.0, 2.0]
+    force_inv_mass: 0.1
+    torque_inv_inertia: 1.0
+    force_damping: 10.0
+    torque_damping: 10.0
+    force_stiffness: 0.0
+    torque_stiffness: 0.0
+    force_response_sign: 1.0
+    torque_response_sign: 1.0
+    max_speed_m_s: 0.025
+    max_angular_speed_rad_s: 0.08726646259971647
+    max_correction_m: 0.055
+    max_correction_rad: 0.2617993877991494  # 15 deg.
+    max_displacement_m: 0.055  # Covers 52 mm depth plus up to 15 mm lateral travel.
+    max_orientation_displacement_rad: 0.2617993877991494  # 15 deg from the start pose.
+    max_command_lead_m: 0.025
+    max_command_angle_rad: 0.04990658503988659
+    max_joint_step_rad: 0.22
+    max_joint_speed_rad_s: 1.0
+    joint_action_tolerance_rad: 0.04    
+    ik_position_tolerance_m: 0.001
+    ik_orientation_tolerance_rad: 0.01
+    holding_position_tolerance_m: 0.00005
+    holding_orientation_tolerance_rad: 0.0005
+    path_samples: 9
+    stop_settle_sec: 0.2
+    stopped_joint_tolerance_rad: 0.0001
+
+    # All six references use base_link axes at the SENSOR origin; no TCP lever-arm shift.
+    # Axial drive remains active below 10.5 - 3 = 7.5 N, covering the
+    # 6 N early pause and 7 N terminal stop thresholds.
+    insertion_target_wrench: [0.0, 0.0, 10.5, 0.0, 0.0, 0.0]
+    # v response = signs * inverse_mass * (desired - measured), with damping.
+    # Retain the existing base-axis signs; verify each on the physical assembly.
+    # With desired=0: +Fx/+Fy -> +X/+Y; +Mx/+My/+Mz -> -Rx/-Ry/-Rz.
+    # Base Fz underload drives -Z during inserting, but never during aligning.
+    insertion_response_signs: [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0]
+    # Deadband on (desired - measured), not on the measured wrench itself.
+    # Fz also has independent absolute pause/resume/terminal-stop thresholds.
+    insertion_error_deadband: [2.0, 1.5, 3.0, 0.13, 0.13, 0.04]
+    insertion_min_depth_m: 0.040  # Contact confirmation requires actual travel within 40-52 mm.
+    insertion_depth_m: 0.052  # Maximum actual/commanded stroke; includes all motion from start.
+    insertion_retreat_allowance_m: 0.001  # No extra depth beyond 52 mm is permitted.
+    insertion_insert_speed_m_s: 0.00035
+    insertion_lateral_speed_m_s: 0.0001
+    insertion_angular_speed_rad_s: 0.002792526803
+    insertion_pause_force_n: 6.0  # Early contact pause; smaller Fz alone does not pause -Z.
+    insertion_resume_force_n: 5.7  # Resume -Z only below this AND with residuals in tolerance.
+    insertion_force_confirm_sec: 3.0
+    insertion_verify_timeout_sec: 10.0  # Stop with unconfirmed contact if verification times out.
+    # At 40 mm, cancel old plans and settle; no further XY/angular correction.
+    # Either actual or target depth fences the boundary; lock uses stopped feedback.
+    # Lock actual XY/orientation only after early residuals qualify for 0.2 s.
+    insertion_terminal_lock_enabled: true
+    insertion_terminal_start_depth_m: 0.040
+    insertion_terminal_stop_force_n: 7.0  # Base +Fz: immediately cancel all motion.
+    insertion_terminal_hold_force_n: 4.5  # Hysteresis after stopping; never auto-resume.
+    insertion_terminal_force_confirm_sec: 0.5
+    # Terminal guards permit nonzero moments, independently of early alignment.
+    insertion_terminal_lateral_force_limit_n: 2.1
+    insertion_terminal_torque_limit_nm: 0.3
+    insertion_alignment_timeout_sec: 150.0  # Continuous blocked-contact correction deadline.
+    # Recovery retains all hard guards during startup, then fixes one feedback baseline.
+    insertion_recovery_startup_sec: 2.0
+    insertion_recovery_baseline_window_sec: 0.3
+    # Resume/completion tolerances in [Fx, Fy] and [Mx, My, Mz] order.
+    insertion_lateral_force_tolerance_by_axis_n: [2.0, 1.5]
+    insertion_torque_tolerance_by_axis_nm: [0.13, 0.13, 0.04]
+    # Entry uses strict >; resume uses <= tolerances and Fz below insertion_resume_force_n.
+    # Qualify each condition with continuous distinct force samples for 0.2 s.
+    # Early axial Fz at insertion_pause_force_n and hard-load faults trigger immediately.
+    # Entry thresholds in [Fx, Fy] and [Mx, My, Mz] order.
+    insertion_alignment_enter_force_by_axis_n: [2.3, 1.8]
+    insertion_alignment_enter_torque_by_axis_nm: [0.14, 0.14, 0.10]
+    insertion_switch_confirm_sec: 0.2
+    insertion_max_lateral_m: 0.015
+    # Gravity changes after hardware tare are removed upstream using the model.
+    insertion_max_rotation_rad: 0.2617993877991494  # 15 deg; within the total orientation envelope.
+    insertion_max_tracking_lead_m: 0.01
+    insertion_max_tracking_angle_rad: 0.020726646259971648
+    # Resume early -Z only after fresh force and actual TCP pose qualify together.
+    insertion_descent_resume_xy_tolerance_m: 0.002
+    insertion_descent_resume_angle_tolerance_rad: 0.008726646259971648  # 0.5 deg.
+    insertion_max_axial_force_n: 15.0
+    insertion_max_lateral_force_n: 15.0
+    insertion_max_sensor_torque_nm: 15.0
+    # Mandatory autonomous-task freshness, independent of the old untimed option.
+    insertion_max_input_age_sec: 0.15
+    insertion_timeout_sec: 400.0
+    insertion_stop_timeout_sec: 3.0
+    # Shared progress watchdog for insertion depth and tracking recovery.
+    insertion_progress_window_sec: 3.0
+    insertion_min_progress_m: 0.0001

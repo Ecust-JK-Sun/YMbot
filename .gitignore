@@ -1,0 +1,27 @@
+# ROS 2 / colcon build artifacts
+build/
+install/
+log/
+Log/
+dist/
+
+# Python caches and packaging artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.pytest_cache/
+.mypy_cache/
+
+# Archives
+*.zip
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+
+# Runtime logs and bags
+*.log
+*.bag
+rosbag2_*/

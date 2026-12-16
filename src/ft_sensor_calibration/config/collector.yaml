@@ -1,0 +1,34 @@
+ft_gravity_collector:
+  ros__parameters:
+    # 当前 PDO 链路的未滤波、未补偿数据；不订阅补偿或软件置零后的话题。
+    wrench_topic: /kl6e/wrench_raw
+    wrench_type: geometry_msgs/msg/WrenchStamped
+    # 主机 PDO 接收时间，不冒充传感器硬件采样时间；SDO 改为 host_poll_midpoint。
+    wrench_stamp_source: host_pdo_receive
+    base_frame: base_link
+    sensor_frame: sensor_frame
+    joint_state_topic: /joint_states
+    # 空列表检查整机全部关节，包括会改变 base_link -> sensor_frame 姿态的身体关节。
+    joint_names: []
+    window_sec: 4.0
+    # 窗口为 [调用时刻-0.1s-4s, 调用时刻-0.1s]，给历史 TF/关节反馈留余量。
+    capture_delay_sec: 0.1
+    min_samples: 20
+    target_captures: 15
+    min_captures: 10
+    max_captures: 20
+    force_std_max: 0.5
+    torque_std_max: 0.05
+    joint_velocity_max: 0.02
+    joint_position_delta_max: 0.01
+    orientation_change_max: 1.0  # degrees
+    min_pose_rotation_deg: 10.0
+    # 绕重力轴转动可能改变姿态而不改变重力方向；这种样本不重复接收。
+    min_gravity_direction_deg: 10.0
+    max_sample_gap_sec: 0.2
+    max_data_age_sec: 0.2
+    joint_sync_tolerance_sec: 0.05
+    gravity_base: [0.0, 0.0, -9.80665]  # base_link 的 Z 轴朝上、底盘水平。
+    output_dir: /home/ymzz/YMbot_ROS2/ft_calibration_data_base_link
+    axis_sign_convention: UNVERIFIED
+    load_description: UNRECORDED

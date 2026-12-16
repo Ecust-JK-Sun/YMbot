@@ -1,0 +1,20 @@
+name: CI (jazzy)
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * 0'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: rostooling/setup-ros-docker:ubuntu-noble-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ros-tooling/action-ros-ci@0.4.5
+        with:
+          target-ros2-distro: jazzy
+          vcs-repo-file-url: ./ft_tools_ros2.repos

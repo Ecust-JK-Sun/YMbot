@@ -1,0 +1,19 @@
+/aruco_node:
+  ros__parameters:
+    marker_size: 0.018
+    aruco_dictionary_id: DICT_4X4_50
+
+    image_topic: /left/left/color/image_rect_raw
+    camera_info_topic: /left/left/color/camera_info
+    camera_frame: left_color_optical_frame
+    # D405 color is published as image_rect_raw by realsense-ros 4.55.1,
+    # but the pixels still match the raw K + D camera model.
+    image_is_rectified: false
+
+    charuco_squares_x: 5
+    charuco_squares_y: 7
+    charuco_square_length: 0.025
+    charuco_marker_length: 0.018
+    charuco_board_frame: charuco_board
+    min_charuco_corners: 12
+    max_reprojection_rmse: 0.5

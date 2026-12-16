@@ -1,0 +1,104 @@
+# Real-hardware trial settings; only runs after an explicit ~/start call.
+# Hard limits below were supplied by the user: N for force, N*m for torque.
+# These limits are NOT the loads to apply during the initial trial.
+x_axis_admittance:
+  ros__parameters:
+    enable_motion: true
+    # Numerical IK stays outside the ROS/TF receiver process.
+    planner_process_enabled: true
+    ik_backend: casadi
+    # Temporary user-requested bypass; joint/workspace/FK guards remain enabled.
+    collision_check_enabled: false
+    # Only used if explicitly switching back to the optional PyBullet backend.
+    pybullet_max_iterations: 800
+    pybullet_residual_threshold: 0.000001
+    performance_log_enabled: true
+    performance_log_each_sample: true
+    performance_log_period_sec: 1.0
+    # Requested untimed mode: disable local age/skew/IK/action deadline faults.
+    # Missing NEW input batches pause integration; spatial/load guards remain.
+    enforce_timing_limits: false
+    wrench_topic: /kl6e/wrench_compensated_zeroed
+    sensor_frame: sensor_frame
+    base_frame: base_link
+    tcp_frame: left_gripper_link
+    right_tcp_frame: right_gripper_link
+    joint_state_topic: /joint_states
+    action_name: /left_arm_controller/follow_joint_trajectory
+    trajectory_topic: /left_arm_controller/joint_trajectory
+    # 50 Hz fresh-input integration; planning consumes the latest correction.
+    rate_hz: 50.0
+    trajectory_horizon_sec: 0.15
+    integrate_while_planning: true
+    reuse_completed_plans: true
+    ready_plan_max_age_sec: 0.15
+    async_diagnostics: true
+    # Express small requested changes relative to the current measured TF;
+    # keep the original FK/TF consistency gate before applying this alignment.
+    feedback_relative_targets: true
+    use_target_topic: false
+    target_topic: /x_axis_admittance/input_tcp
+
+    # Candidate for yielding tests: 0.5 N + 0.3 N deadband = 0.8 N per axis.
+    # Verify unloaded noise and physical signs in read-only preview first.
+    force_threshold_n: [0.8, 0.8, 0.8]
+    torque_threshold_nm: [0.2, 0.2, 0.2]
+    force_deadband_n: 0.5
+    torque_deadband_nm: 0.03
+    force_limits_n: [50.0, 50.0, 50.0]
+    torque_limits_nm: [50.0, 50.0, 50.0]
+
+    force_inv_mass: 0.1
+    torque_inv_inertia: 1.0
+    force_damping: 10.0
+    torque_damping: 10.0
+    force_stiffness: 0.0
+    torque_stiffness: 0.0
+    # Confirm fresh unloaded TCP wrench, cancel old goals, then hold feedback.
+    # Release gates: 0.75 * 0.8 N = 0.6 N, 0.75 * 0.23 Nm = 0.1725 Nm.
+    hold_on_release: true
+    release_confirm_sec: 0.06
+    release_min_samples: 3
+    release_threshold_ratio: 0.75
+    release_max_sample_gap_sec: 0.1
+    # Requested response: yield along the measured TCP force/torque in base axes.
+    # Confirm sensor signs physically; restart stopped node after changing gains.
+    force_response_sign: 1.0
+    torque_response_sign: 1.0
+
+    # Per-axis cap: 25 mm/s / 50 Hz = 0.5 mm per nominal integration step.
+    # This is an upper bound; the admittance dynamics determine the actual step.
+    # A candidate beyond the 25 mm command/feedback guard below is still rejected.
+    # Workspace uses a norm: sqrt(3) * 25 mm = 43.30 mm < 50 mm.
+    # Preserve a 5 deg total rotation guard: per-axis 2.5 deg gives 4.33 deg combined.
+    # At 50 Hz, the angular speed cap gives 0.1 deg per axis per step.
+    max_speed_m_s: 0.025
+    max_angular_speed_rad_s: 0.08726646259971647
+    max_correction_m: 0.05
+    max_correction_rad: 0.04363323129985824
+    # Must be at least max_command_lead_m to pass configuration validation.
+    max_displacement_m: 0.05
+    max_orientation_displacement_rad: 0.08726646259971647
+    # Retain 25 mm translational separation and the selected 0.0499066 rad angular guard.
+    max_command_lead_m: 0.025
+    max_command_angle_rad: 0.04990658503988659
+    max_joint_step_rad: 0.12
+    # Segment average speed cap, within the URDF's 1.0 rad/s declaration.
+    max_joint_speed_rad_s: 1.0
+    # Explicit action path/goal position tolerance: 0.03 rad (about 1.72 deg).
+    joint_action_tolerance_rad: 0.03
+    # Preserve existing FK/TF agreement and IK residual tolerances.
+    ik_position_tolerance_m: 0.001
+    ik_orientation_tolerance_rad: 0.01
+    # Independent motion trigger; does not tighten FK/TF consistency checks.
+    holding_position_tolerance_m: 0.0002
+    holding_orientation_tolerance_rad: 0.0017453292519943296
+    # Retain the user-selected 0.12 rad joint cap and nine path samples
+    # (at most 0.015 rad per joint per interval). More samples increase latency.
+    # The Cartesian planner retries closer poses when a joint segment is too large.
+    path_samples: 9
+
+    # Diagnostic reference values; not enforced while enforce_timing_limits=false.
+    max_data_age_sec: 0.15
+    max_sync_error_sec: 0.06
+    max_dt_sec: 0.1

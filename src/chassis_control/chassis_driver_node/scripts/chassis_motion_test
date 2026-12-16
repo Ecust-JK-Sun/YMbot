@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+
+import argparse
+from contextlib import ExitStack
+import csv
+from dataclasses import dataclass
+import math
+import signal
+from statistics import mean
+import sys
+import time
+
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
+from rclpy.utilities import remove_ros_args
+from std_msgs.msg import Bool
+from tf2_msgs.msg import TFMessage
+import yaml
+
+
+PERIOD = 0.05
+FEEDBACK_TIMEOUT = 0.5
+STOP_SECONDS = 1.0
+MAX_SPEED = 0.2
+
+
+@dataclass(frozen=True)
+class Segment:
+    action: str
+    target: float
+    speed: float
+    duration: float | None
+    timeout: float
+
+    @property
+    def target_units(self):
+        return 'm' if self.action == 'drive' else 'deg'
+
+    def velocity(self):
+        signed_speed = math.copysign(self.speed, self.target)
+        if self.action == 'drive':
+            return signed_speed, 0.0
+        return 0.0, signed_speed
+
+
+def finite_number(value, name):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f'{name} must be finite')
+    return result
+
+
+def parse_segment(values, mode):
+    action = values['action']
+    if action not in ('drive', 'turn'):
+        raise ValueError('action must be drive or turn')
+    target = finite_number(values['target'], 'target')
+    speed = finite_number(values['speed'], 'speed')
+    timeout = finite_number(values['timeout'], 'timeout')
+    if target == 0 or timeout <= 0 or not 0 < speed <= MAX_SPEED:
+        raise ValueError(f'use a nonzero target, positive timeout and speed in (0, {MAX_SPEED}]')
+
+    duration = None
+    if mode == 'timed':
+        duration = finite_number(values['duration'], 'duration')
+        if not 0 < duration < timeout:
+            raise ValueError('duration must be positive and shorter than timeout')
+    return Segment(action, target, speed, duration, timeout)
+
+
+@dataclass(frozen=True)
+class Pose:
+    stamp_ns: int
+    x: float
+    y: float
+    yaw: float
+
+
+def relative_pose(start, current):
+    dx, dy = current.x - start.x, current.y - start.y
+    cosine, sine = math.cos(start.yaw), math.sin(start.yaw)
+    return (
+        dx * cosine + dy * sine,
+        -dx * sine + dy * cosine,
+        math.degrees(current.yaw - start.yaw),
+    )
+
+
+class MotionTest(Node):
+    def __init__(self, args, log):
+        super().__init__('chassis_motion_test')
+        self.args = args
+        self.log = log
+        self.connected = False
+        self.last_status = 0.0
+        self.armed = False
+        self.connection_lost = False
+        self.pose = None
+        self.pose_frames = None
+        self.last_pose_received = 0.0
+        self.publisher = self.create_publisher(Twist, args.cmd_topic, 1)
+        self.create_subscription(Bool, args.status_topic, self.update_status, 1)
+        if args.tf_child:
+            self.create_subscription(TFMessage, '/tf', self.update_tf, qos_profile_sensor_data)
+        elif args.odom_topic:
+            self.create_subscription(
+                Odometry, args.odom_topic, self.update_odom, qos_profile_sensor_data)
+
+    def update_status(self, msg):
+        self.connected = msg.data
+        self.last_status = time.monotonic()
+        if self.armed and not self.connected:
+            self.connection_lost = True
+
+    def update_odom(self, msg):
+        pose = msg.pose.pose
+        self.update_pose(msg.header, msg.child_frame_id, pose.position, pose.orientation)
+
+    def update_tf(self, msg):
+        for item in msg.transforms:
+            if (item.header.frame_id, item.child_frame_id) == (
+                self.args.tf_parent, self.args.tf_child
+            ):
+                self.update_pose(
+                    item.header, item.child_frame_id,
+                    item.transform.translation, item.transform.rotation)
+
+    def update_pose(self, header, child_frame, position, orientation):
+        frames = (header.frame_id, child_frame)
+        if not all(frames) or self.pose_frames not in (None, frames):
+            return
+        stamp_ns = header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
+        if not self.valid_stamp(stamp_ns) or (self.pose and stamp_ns <= self.pose.stamp_ns):
+            return
+
+        quaternion = (orientation.x, orientation.y, orientation.z, orientation.w)
+        norm = math.hypot(*quaternion)
+        if not math.isfinite(norm) or norm < 1e-6:
+            return
+        if not (math.isfinite(position.x) and math.isfinite(position.y)):
+            return
+        qx, qy, qz, qw = (component / norm for component in quaternion)
+        yaw = math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+        if self.pose:
+            yaw = self.pose.yaw + math.remainder(yaw - self.pose.yaw, math.tau)
+
+        self.pose = Pose(stamp_ns, position.x, position.y, yaw)
+        self.pose_frames = frames
+        self.last_pose_received = time.monotonic()
+
+    def valid_stamp(self, stamp_ns):
+        age = (self.get_clock().now().nanoseconds - stamp_ns) / 1e9
+        return stamp_ns > 0 and -0.1 <= age <= FEEDBACK_TIMEOUT
+
+    def fresh_pose(self):
+        if (self.pose and time.monotonic() - self.last_pose_received < FEEDBACK_TIMEOUT
+                and self.valid_stamp(self.pose.stamp_ns)):
+            return self.pose
+        return None
+
+    def ready(self):
+        return (
+            self.connected and time.monotonic() - self.last_status < FEEDBACK_TIMEOUT
+            and self.publisher.get_subscription_count() > 0
+        )
+
+    def check_ownership(self):
+        if self.count_publishers(self.publisher.topic_name) != 1:
+            raise RuntimeError('the motion runner must be the only velocity publisher')
+        if self.count_publishers(self.args.status_topic) != 1:
+            raise RuntimeError('exactly one chassis connection status publisher is required')
+
+    def arm(self):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            rclpy.spin_once(self, timeout_sec=PERIOD)
+            if self.ready():
+                self.check_ownership()
+                if self.args.mode == 'timed' or self.fresh_pose():
+                    self.armed = True
+                    return
+        raise RuntimeError('timed out waiting for the driver or fresh pose feedback')
+
+    def check_motion(self):
+        if self.connection_lost or not self.ready():
+            raise RuntimeError('lost chassis driver connection')
+        self.check_ownership()
+        pose = self.fresh_pose()
+        if self.args.mode == 'odom' and pose is None:
+            raise RuntimeError('lost fresh odometry feedback')
+        return pose
+
+    def publish(self, linear, angular, segment, phase):
+        msg = Twist()
+        msg.linear.x = linear
+        msg.angular.z = angular
+        self.publisher.publish(msg)
+        if self.log:
+            pose = self.fresh_pose()
+            feedback = (pose.stamp_ns, pose.x, pose.y, pose.yaw) if pose else ('', '', '', '')
+            self.log.writerow((
+                self.get_clock().now().nanoseconds, segment, phase, linear, angular, *feedback,
+            ))
+
+    def spin_for(self, seconds):
+        deadline = time.monotonic() + seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            rclpy.spin_once(self, timeout_sec=remaining)
+
+    def stop_for(self, seconds, index, *, check=False):
+        feedback_complete = True
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.publish(0.0, 0.0, index, 'stopping')
+            if check:
+                feedback_complete &= self.check_motion() is not None
+            self.spin_for(max(0.0, min(PERIOD, deadline - time.monotonic())))
+        return feedback_complete
+
+    def run_segment(self, segment, index):
+        self.get_logger().info(
+            f'Segment {index} {segment.action} {segment.target:g} {segment.target_units}')
+        start_pose = self.check_motion()
+        feedback_complete = start_pose is not None
+        start = time.monotonic()
+        while True:
+            current_pose = self.check_motion()
+            feedback_complete &= current_pose is not None
+            elapsed = time.monotonic() - start
+            if elapsed >= segment.timeout:
+                raise RuntimeError(f'segment {index} exceeded its timeout')
+
+            remaining_time = segment.timeout - elapsed
+            if segment.duration is not None:
+                remaining_time = min(remaining_time, segment.duration - elapsed)
+                if remaining_time <= 0:
+                    break
+            else:
+                forward, _, turn = relative_pose(start_pose, current_pose)
+                position = forward if segment.action == 'drive' else turn
+                remaining = abs(segment.target) - math.copysign(1, segment.target) * position
+                if remaining <= 0:
+                    break
+
+            linear, angular = segment.velocity()
+            self.publish(linear, angular, index, 'moving')
+            self.spin_for(min(PERIOD, remaining_time))
+
+        feedback_complete &= self.stop_for(STOP_SECONDS, index, check=True)
+        end_pose = self.fresh_pose()
+        if feedback_complete and end_pose:
+            x, y, yaw = relative_pose(start_pose, end_pose)
+            self.get_logger().info(
+                f'Segment {index} feedback after settling: x={x:.4f} m, '
+                f'y={y:.4f} m, yaw={yaw:.2f} deg')
+        elif self.args.odom_topic or self.args.tf_child:
+            self.get_logger().warning(f'Segment {index} had incomplete pose feedback')
+
+
+def report_measurements(path):
+    groups = {}
+    trial_ids = set()
+    actions = ('forward', 'reverse', 'left', 'right')
+    with open(path, newline='', encoding='utf-8-sig') as stream:
+        for row in csv.DictReader(stream):
+            action = row['action'].strip()
+            trial = row['trial'].strip()
+            if action not in actions or not trial or (action, trial) in trial_ids:
+                raise ValueError('each row needs a valid action and a unique trial ID per action')
+            trial_ids.add((action, trial))
+
+            targets = {'heading_deg': 0.0}
+            if action in ('forward', 'reverse'):
+                targets.update(distance_cm=100.0, lateral_cm=0.0)
+            else:
+                targets['heading_deg'] = 1800.0 if action == 'left' else -1800.0
+
+            group = groups.setdefault(action, {})
+            trial_errors = {}
+            for metric, target in targets.items():
+                observed = finite_number(row[metric], metric)
+                trial_errors[metric] = observed - target
+                odom_metric = f'odom_{metric}'
+                if row.get(odom_metric):
+                    trial_errors[odom_metric] = finite_number(row[odom_metric], odom_metric) - observed
+
+            values = ', '.join(f'{key}={value:+.2f}' for key, value in trial_errors.items())
+            print(f'{action} trial={trial}: {values}')
+            for key, value in trial_errors.items():
+                group.setdefault(key, []).append(value)
+
+    if not groups:
+        raise ValueError('no measurement rows found')
+
+    print('Summary (signed mean and maximum absolute error)')
+    for action in actions:
+        for key, samples in groups.get(action, {}).items():
+            print(f'{action} {key}: n={len(samples)} mean={mean(samples):+.2f} '
+                  f'max_abs={max(map(abs, samples)):.2f}')
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description='Run or preview YMBOT chassis motion tests')
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--drive', type=float, metavar='SIGNED_METRES')
+    action.add_argument('--turn', type=float, metavar='SIGNED_DEGREES')
+    action.add_argument('--route', metavar='SEGMENTS_YAML')
+    action.add_argument('--measurements', metavar='TRIALS_CSV')
+
+    parser.add_argument('--execute', action='store_true', help='enable actual ROS velocity output')
+    parser.add_argument('--mode', choices=('timed', 'odom'), default='timed')
+    parser.add_argument('--speed', metavar='M_PER_S_OR_RAD_PER_S')
+    parser.add_argument('--duration', metavar='SECONDS', help='calibrated duration in timed mode')
+    parser.add_argument('--timeout', metavar='SECONDS')
+    parser.add_argument('--cmd-topic', default='/key_cmd_vel')
+    parser.add_argument('--status-topic', default='/chassis_driver_node/connected')
+    feedback = parser.add_mutually_exclusive_group()
+    feedback.add_argument('--odom-topic')
+    feedback.add_argument('--tf-child', help='child of a direct dynamic /tf transform')
+    parser.add_argument('--tf-parent', default='odom')
+    parser.add_argument('--log', metavar='COMMAND_AND_FEEDBACK_CSV')
+    args = parser.parse_args(argv)
+
+    if args.mode == 'odom' and not (args.odom_topic or args.tf_child):
+        args.odom_topic = '/odom'
+    return args
+
+
+def segments_for(args):
+    if args.route is not None:
+        with open(args.route, encoding='utf-8') as stream:
+            values = yaml.safe_load(stream)['segments']
+        if not isinstance(values, list) or not values:
+            raise ValueError('route segments must be a nonempty list')
+    else:
+        values = [{
+            'action': 'drive' if args.drive is not None else 'turn',
+            'target': args.drive if args.drive is not None else args.turn,
+            'speed': args.speed,
+            'duration': args.duration,
+            'timeout': args.timeout,
+        }]
+    return [parse_segment(item, args.mode) for item in values]
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def execute(args, segments, log):
+    rclpy.init(args=sys.argv, signal_handler_options=SignalHandlerOptions.NO)
+    try:
+        signal.signal(signal.SIGTERM, interrupt)
+        node = MotionTest(args, log)
+        result = 0
+        index = 0
+        try:
+            node.arm()
+            for index, segment in enumerate(segments, start=1):
+                node.run_segment(segment, index)
+        except (RuntimeError, KeyboardInterrupt) as error:
+            node.get_logger().error(f'Test stopped: {str(error) or "interrupted"}')
+            result = 1
+        finally:
+            try:
+                if node.armed:
+                    node.stop_for(0.5, index)
+            except KeyboardInterrupt:
+                result = 1
+            finally:
+                node.destroy_node()
+        return result
+    finally:
+        rclpy.try_shutdown()
+
+
+def main():
+    args = parse_args(remove_ros_args(sys.argv)[1:])
+    try:
+        if args.measurements is not None:
+            report_measurements(args.measurements)
+            return 0
+
+        segments = segments_for(args)
+        for index, segment in enumerate(segments, start=1):
+            print(f'{index}: {segment.action} {segment.target:g} {segment.target_units}, '
+                  f'speed={segment.speed:g}, duration={segment.duration}, '
+                  f'timeout={segment.timeout:g} s', flush=True)
+
+        if not args.execute:
+            print('Preview. Use --execute to publish velocity commands.')
+            return 0
+
+        with ExitStack() as stack:
+            log = None
+            if args.log:
+                stream = stack.enter_context(open(args.log, 'x', newline='', encoding='utf-8'))
+                log = csv.writer(stream)
+                log.writerow(('stamp_ns', 'segment', 'phase', 'linear_x', 'angular_z',
+                              'pose_stamp_ns', 'x_m', 'y_m', 'unwrapped_yaw_rad'))
+            return execute(args, segments, log)
+    except (KeyError, TypeError, ValueError, OSError, yaml.YAMLError) as error:
+        print(f'Chassis test error: {error}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
