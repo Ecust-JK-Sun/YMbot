@@ -1,0 +1,56 @@
+1.livox driver
+	cd DRIVER/driver
+	source install/setup.bash
+	ros2 launch livox_ros_driver2 msg_MID360_launch.py
+2.car driver
+	cd YMbot_ROS2
+	source install/setup.bash
+	ros2 run chassis_driver_node chassis_driver_node
+2.1 key board
+	ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args --remap cmd_vel:=/key_cmd_vel
+3.SLAM 
+	a.mapping
+		cd Car/Super_Lio_jazzy
+		source install/setup.bash
+		ros2 launch super_lio Livox_mid360.py
+	b.relocation
+		cd Car/Super_Lio_jazzy
+		source install/setup.bash
+		ros2 launch super_lio relocation.py
+4.navigation
+	cd Car/PNC_ROS2_JAZZY
+	source install/setup.bash
+	ros2 launch front2end_search navigation.launch.py
+5. start
+	ros2 topic pub --once /start std_msgs/msg/Bool "{data: true}"
+6. 2dmap
+	cd Car/PNC_ROS2_JAZZY
+	source install/setup.bash
+	ros2 launch navi_map real_map.launch.py	
+7.save map
+	ros2 run nav2_map_server map_saver_cli -f /home/ymzz/Car/PNC_ROS2_JAZZY/install/navi_map/share/navi_map/maps/123lab202 --ros-args --remap map:=/projected_map -p map_subscribe_transient_local:=true
+	-f 路径 ，可修改123lab202保存多个场景地图
+/home/ymzz/Car/PNC_ROS2_JAZZY/install/front2end_search/share/front2end_search/launch/navigation.launch.py
+修改map后修改这里指定的地图的yaml文件
+	
+	
+
+extra
+pre : car driver && key board
+conda deactivate
+1. mapinng
+	a.livox driver
+	b.SLAM mapping
+2. 3d map -> 2d
+	a.livox driver
+	b.SLAM relocation
+	c.2dmap
+	c.运动至2d地图完整
+	d.savemap
+3.navigation 
+	a.livox driver
+	b.SLAM relocation
+	c.navigation
+	d.给目标点(rviz)
+	e.start
+

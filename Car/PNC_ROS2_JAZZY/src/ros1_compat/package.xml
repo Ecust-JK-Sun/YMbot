@@ -1,0 +1,24 @@
+<package format="3">
+  <name>ros1_compat</name>
+  <version>0.1.0</version>
+  <description>Small ROS1-style compatibility headers used while migrating PNC to ROS2 Jazzy.</description>
+  <maintainer email="todo@example.com">PNC ROS2 migration</maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>ament_index_cpp</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_geometry_msgs</depend>
+  <depend>ackermann_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

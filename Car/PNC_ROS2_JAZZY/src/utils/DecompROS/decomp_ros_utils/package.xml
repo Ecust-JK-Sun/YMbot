@@ -1,0 +1,21 @@
+<package format="3">
+  <name>decomp_ros_utils</name>
+  <version>0.1.0</version>
+  <description>Header-only ROS2 Jazzy subset of DecompROS utilities used by PNC.</description>
+  <maintainer email="todo@example.com">PNC ROS2 migration</maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>ros1_compat</depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>decomp_ros_msgs</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

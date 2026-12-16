@@ -1,0 +1,69 @@
+global_costmap_node:
+  ros__parameters:
+    use_sim_time: false
+    global_frame: map
+    robot_base_frame: robot
+    transform_tolerance: 0.5
+    initial_transform_timeout: 5.0
+    update_frequency: 2.0
+    publish_frequency: 1.0
+    resolution: 0.01
+    always_send_full_costmap: true
+    rolling_window: false
+    track_unknown_space: true
+    robot_radius: 0.32
+    plugins: ["static_layer", "inflation_layer"]
+    static_layer:
+      plugin: "nav2_costmap_2d::StaticLayer"
+      enabled: true
+      map_topic: /map
+      map_subscribe_transient_local: true
+      subscribe_to_updates: true
+      track_unknown_space: true
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      enabled: true
+      inflation_radius: 1.5
+      cost_scaling_factor: 3.0
+
+local_costmap_node:
+  ros__parameters:
+    use_sim_time: false
+    global_frame: map
+    robot_base_frame: robot
+    transform_tolerance: 0.5
+    initial_transform_timeout: 5.0
+    update_frequency: 10.0
+    publish_frequency: 5.0
+    always_send_full_costmap: true
+    rolling_window: true
+    width: 12
+    height: 12
+    resolution: 0.01
+    track_unknown_space: false
+    robot_radius: 0.32
+    plugins: ["obstacle_layer", "inflation_layer"]
+    obstacle_layer:
+      plugin: "nav2_costmap_2d::ObstacleLayer"
+      enabled: true
+      max_obstacle_height: 2.0
+      observation_sources: pointcloud
+      pointcloud:
+        topic: /lio/cloud_imu
+        sensor_frame: imu
+        data_type: PointCloud2
+        marking: true
+        clearing: true
+        obstacle_max_range: 10.0
+        obstacle_min_range: 0.0
+        raytrace_max_range: 11.0
+        raytrace_min_range: 0.0
+        expected_update_rate: 0.0
+        observation_persistence: 0.0
+        min_obstacle_height: 0.0
+        max_obstacle_height: 2.0
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      enabled: true
+      inflation_radius: 1.5
+      cost_scaling_factor: 3.0

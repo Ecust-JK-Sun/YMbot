@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>moveto_nav</name>
+  <version>0.1.0</version>
+  <description>Python interface for sending pose goals to the PNC ROS 2 base navigation stack.</description>
+  <maintainer email="ymzz@example.com">ymzz</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+  <exec_depend>lifecycle_msgs</exec_depend>
+</package>

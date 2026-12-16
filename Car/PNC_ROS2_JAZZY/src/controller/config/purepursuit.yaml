@@ -1,0 +1,26 @@
+controller_server:
+  ros__parameters:
+    purepursuit_node:
+      lookahead_distance: 0.4
+      vehicle_avg_speed: 0.5
+
+      kp_yaw_: 0.2
+      kd_yaw_: 0.0
+      kp_pos_: 0.1
+
+      end_yaw_kp_: 1.5
+      end_yaw_ki_: 0.1
+      end_yaw_kd_: 0.08
+
+      end_pos_kp_: 0.5
+      end_pos_ki_: 0.001
+      end_pos_kd_: 0.01
+
+      curvature_velocity_gain: 0.5
+      lateral_velocity_gain: 0.5
+      rotate_in_place_threshold: 1.0
+      derivative_filter_lambda: 0.8
+
+      goal_slowdown_distance: 0.6
+      goal_position_tolerance: 0.03
+      goal_yaw_tolerance: 0.1

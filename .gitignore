@@ -25,3 +25,22 @@ __pycache__/
 *.log
 *.bag
 rosbag2_*/
+
+# Chassis workspaces: local maps, captured routes, logs and backups
+/Car/backup/
+/Car/*/map_exports/
+/Car/*/log.txt
+/Car/*/src/controller/csv/
+/Car/*/src/controller/finish_error_log.txt
+/Car/*/src/super_lio/logs/*
+!/Car/*/src/super_lio/logs/.gitignore
+/Car/**/*.before_*
+/Car/**/*.pcd
+/Car/**/*.pgm
+/Car/**/*.db3
+/Car/**/*.mcap
+/Car/**/*.bag.*
+/Car/**/*.bak
+/Car/**/.catkin_workspace
+/DRIVER/driver/devel/
+/DRIVER/driver/src/livox_ros_driver2/launch/
