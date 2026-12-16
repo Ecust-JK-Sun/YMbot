@@ -7,6 +7,28 @@
   <maintainer email="ymzz@todo.todo">ymzz</maintainer>
   <license>TODO: License declaration</license>
 
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>chassis_driver_node</exec_depend>
+  <exec_depend>inspire_hand</exec_depend>
+  <exec_depend>kl6e_force_sensor</exec_depend>
+  <exec_depend>vr_receiver_tcp</exec_depend>
+  <exec_depend>zhixing_gripper</exec_depend>
+  <exec_depend>ik_solver_pkg</exec_depend>
+  <exec_depend>remote_operate_pkg</exec_depend>
+  <exec_depend>ymbot_d_control</exec_depend>
+  <exec_depend>realsense2_camera</exec_depend>
+  <exec_depend>orbbec_camera</exec_depend>
+  <exec_depend>orbbec_camera_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-pil</exec_depend>
+
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>

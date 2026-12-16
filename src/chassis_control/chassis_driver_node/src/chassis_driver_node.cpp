@@ -1,249 +1,221 @@
-#include "chassis_driver_node.hpp"
+#include <chassis_driver_node.hpp>
 
-#include <arpa/inet.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
+#include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cmath>
-#include <stdexcept>
-#include <string>
-
-using namespace std::chrono_literals;
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <netinet/tcp.h>
 
 namespace ymrobot
 {
-ChassisDriverNode::ChassisDriverNode() : Node("chassis_driver_node")
-{
-    const auto address = declare_parameter<std::string>("server_address", "192.168.10.10");
-    const auto port = declare_parameter<int>("server_port", 31001);
-    const auto topic = declare_parameter<std::string>("key_vel_move_base_topic", "/key_cmd_vel");
-    const auto timeout = declare_parameter<double>("command_timeout_sec", 0.3);
-
-    server_address_.sin_family = AF_INET;
-    if (inet_pton(AF_INET, address.c_str(), &server_address_.sin_addr) != 1 ||
-        port < 1 || port > 65535)
-    {
-        throw std::invalid_argument("Invalid chassis TCP address or port");
-    }
-    if (!std::isfinite(timeout) || timeout < 0.05 || timeout > 5.0)
-    {
-        throw std::invalid_argument("command_timeout_sec must be between 0.05 and 5 seconds");
-    }
-    server_address_.sin_port = htons(static_cast<uint16_t>(port));
-    command_topic_ = rclcpp::expand_topic_or_service_name(topic, get_name(), get_namespace());
-    command_timeout_ = std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double>(timeout));
-
-    connected_pub_ = create_publisher<std_msgs::msg::Bool>("~/connected", 1);
-    timer_ = create_wall_timer(50ms, [this] { Update(); });
-    RCLCPP_INFO(get_logger(), "Chassis TCP endpoint %s:%d", address.c_str(), static_cast<int>(port));
+namespace {
+const std::string kStop =
+    "/api/joy_control?angular_velocity=0.000000&linear_velocity=0.000000\n";
+constexpr int kConnectTimeoutMs = 200;
+constexpr int kSendTimeoutMs = 100;
 }
+
+ChassisDriverNode::ChassisDriverNode() : Node("chassis_driver_node") { Init(); }
 
 ChassisDriverNode::~ChassisDriverNode()
 {
-    if (connected_)
-    {
-        SendVelocity(0.0, 0.0);
-    }
-    if (socket_ >= 0)
-    {
-        close(socket_);
-    }
+    running_ = false;
+    if (chassis_task_process_thread_.joinable()) chassis_task_process_thread_.join();
+    // Best effort only: a disconnected chassis must enforce its own timeout.
+    // SendTcpMessage is bounded and is also usable after rclcpp shutdown.
+    SendTcpMessage(kStop);
+    CloseTcpClient();
 }
 
-void ChassisDriverNode::ReceiveVelocity(const geometry_msgs::msg::Twist &msg)
+void ChassisDriverNode::Init()
 {
-    if (!connected_)
-    {
-        return;
-    }
-
-    linear_ = msg.linear.x;
-    angular_ = msg.angular.z;
-    if (!std::isfinite(linear_) || !std::isfinite(angular_))
-    {
-        linear_ = 0.0;
-        angular_ = 0.0;
-    }
-    if (linear_ == 0.0 && angular_ == 0.0)
-    {
-        stop_pending_ = true;
-    }
-    command_time_ = Clock::now();
+    InitParams();
+    CreateSubAndPub();
+    InvokeKeyControl(0.0, 0.0);
+    chassis_task_process_thread_ = std::thread(&ChassisDriverNode::ChassisTaskProcessThread, this);
 }
 
-void ChassisDriverNode::Update()
+void ChassisDriverNode::InitParams()
 {
-    const auto now = Clock::now();
-    if (connected_)
-    {
-        UpdateVelocity(now);
-    }
-    else
-    {
-        UpdateConnection(now);
-    }
-
-    std_msgs::msg::Bool status;
-    status.data = connected_;
-    connected_pub_->publish(status);
+    declare_parameter("server_address", "192.168.10.10");
+    declare_parameter("server_port", 31001);
+    declare_parameter("key_vel_move_base_topic", "/key_cmd_vel");
+    declare_parameter("command_timeout_sec", 0.5);
+    server_address_ = get_parameter("server_address").as_string();
+    server_port_ = get_parameter("server_port").as_int();
+    key_vel_move_base_topic_ = get_parameter("key_vel_move_base_topic").as_string();
+    command_timeout_sec_ = get_parameter("command_timeout_sec").as_double();
+    if (!std::isfinite(command_timeout_sec_) || command_timeout_sec_ <= 0.0 || command_timeout_sec_ > 1.0)
+        command_timeout_sec_ = 0.5;
 }
 
-void ChassisDriverNode::UpdateConnection(Clock::time_point now)
+void ChassisDriverNode::CreateSubAndPub()
 {
-    if (socket_ < 0)
-    {
-        if (now < retry_after_)
-        {
-            return;
-        }
+    key_vel_control_sub_ = create_subscription<geometry_msgs::msg::Twist>(
+        key_vel_move_base_topic_, 1,
+        std::bind(&ChassisDriverNode::KeyControlSubCallback, this, std::placeholders::_1));
+}
 
-        socket_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (socket_ < 0)
-        {
-            Disconnect("socket creation failed");
-            return;
-        }
-
-        const int no_delay = 1;
-        const int tcp_timeout_ms = 1000;
-        if (setsockopt(socket_, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) != 0 ||
-            setsockopt(socket_, IPPROTO_TCP, TCP_USER_TIMEOUT,
-                &tcp_timeout_ms, sizeof(tcp_timeout_ms)) != 0)
-        {
-            Disconnect("could not configure the socket");
-            return;
-        }
-
-        connect_deadline_ = now + 500ms;
-        if (connect(socket_, reinterpret_cast<const sockaddr *>(&server_address_),
-            sizeof(server_address_)) == 0)
-        {
-            FinishConnection();
-        }
-        else if (errno != EINPROGRESS)
-        {
-            Disconnect("connect failed");
-        }
-        return;
+bool ChassisDriverNode::InitTcpClient()
+{
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    const int enabled = 1, user_timeout = 500, send_buffer = 4096;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(server_port_);
+    if (inet_pton(AF_INET, server_address_.c_str(), &address.sin_addr) != 1) {
+        close(fd);
+        return false;
     }
-
-    pollfd pending{socket_, POLLOUT, 0};
-    const auto ready = poll(&pending, 1, 0);
-    if (ready > 0)
-    {
+    int result = connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    if (result < 0 && errno == EINPROGRESS) {
+        pollfd poll_fd{fd, POLLOUT, 0};
+        result = poll(&poll_fd, 1, kConnectTimeoutMs);
         int error = 0;
-        socklen_t size = sizeof(error);
-        if (getsockopt(socket_, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0 &&
-            (pending.revents & POLLOUT) && !(pending.revents & (POLLERR | POLLHUP | POLLNVAL)))
-        {
-            FinishConnection();
-        }
-        else
-        {
-            Disconnect("connect failed");
-        }
+        socklen_t len = sizeof(error);
+        if (result > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0 && error == 0)
+            result = 0;
+        else result = -1;
     }
-    else if (now >= connect_deadline_)
+    if (result != 0) {
+        close(fd);
+        return false;
+    }
     {
-        Disconnect("connect timed out");
+        std::lock_guard<std::mutex> lock(tcp_socket_mutex_);
+        if (tcp_socket_fd_ >= 0) close(tcp_socket_fd_);
+        tcp_socket_fd_ = fd;
+    }
+    // Do not replay a command captured before reconnect, even if its sender
+    // continues publishing. Every connection starts with a zero packet.
+    InvokeKeyControl(0.0, 0.0);
+    if (!SendTcpMessage(kStop)) return false;
+    RCLCPP_INFO(get_logger(), "TCP connected; old commands discarded: %s:%d",
+                server_address_.c_str(), server_port_);
+    return true;
+}
+
+void ChassisDriverNode::CloseTcpClient()
+{
+    std::lock_guard<std::mutex> lock(tcp_socket_mutex_);
+    if (tcp_socket_fd_ >= 0) {
+        shutdown(tcp_socket_fd_, SHUT_RDWR);
+        close(tcp_socket_fd_);
+        tcp_socket_fd_ = -1;
     }
 }
 
-void ChassisDriverNode::FinishConnection()
+void ChassisDriverNode::ChassisTaskProcessThread()
 {
-    // Establish a stationary command before allowing new velocity messages.
-    if (!SendVelocity(0.0, 0.0))
-    {
-        Disconnect("initial stop send failed");
+    while (running_ && rclcpp::ok()) {
+        bool connected;
+        {
+            std::lock_guard<std::mutex> lock(tcp_socket_mutex_);
+            connected = tcp_socket_fd_ >= 0;
+        }
+        if (!connected) {
+            InitTcpClient();
+        } else {
+            std::string message = kStop;
+            {
+                std::lock_guard<std::mutex> lock(latest_cmd_mutex_);
+                if (has_latest_cmd_ && std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - latest_cmd_time_).count() <= command_timeout_sec_)
+                    message = latest_cmd_;
+            }
+            // No reconnect/retry here: the next cycle re-reads the latest
+            // command after checking its age. A failed packet is discarded.
+            SendTcpMessage(message);
+            DrainTcpRecv();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+bool ChassisDriverNode::SendTcpMessage(const std::string& message)
+{
+    std::lock_guard<std::mutex> lock(tcp_socket_mutex_);
+    if (tcp_socket_fd_ < 0 || message.empty()) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kSendTimeoutMs);
+    size_t sent = 0;
+    while (sent < message.size() && std::chrono::steady_clock::now() < deadline) {
+        const auto count = send(tcp_socket_fd_, message.data()+sent,
+                                message.size()-sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (count > 0) { sent += static_cast<size_t>(count); continue; }
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd poll_fd{tcp_socket_fd_, POLLOUT, 0};
+            poll(&poll_fd, 1, 10);
+            continue;
+        }
+        break;
+    }
+    if (sent == message.size()) return true;
+    shutdown(tcp_socket_fd_, SHUT_RDWR);
+    close(tcp_socket_fd_);
+    tcp_socket_fd_ = -1;
+    RCLCPP_WARN(get_logger(), "TCP send failed/timed out; command discarded");
+    return false;
+}
+
+bool ChassisDriverNode::DrainTcpRecv()
+{
+    std::lock_guard<std::mutex> lock(tcp_socket_mutex_);
+    if (tcp_socket_fd_ < 0) return false;
+    char buffer[4096];
+    // Bound draining so a chatty server cannot starve the command watchdog.
+    for (int i = 0; i < 8; ++i) {
+        const auto count = recv(tcp_socket_fd_, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (count > 0) continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
+        if (count < 0 && errno == EINTR) continue;
+        shutdown(tcp_socket_fd_, SHUT_RDWR);
+        close(tcp_socket_fd_);
+        tcp_socket_fd_ = -1;
+        return false;
+    }
+    return true;
+}
+
+void ChassisDriverNode::AddTaskMessages(const std::string& message)
+{
+    std::lock_guard<std::mutex> lock(latest_cmd_mutex_);
+    latest_cmd_ = message;
+    has_latest_cmd_ = true;
+    latest_cmd_time_ = std::chrono::steady_clock::now();
+}
+
+void ChassisDriverNode::InvokeKeyControl(const double& velocity, const double& angle)
+{
+    if (!std::isfinite(velocity) || !std::isfinite(angle)) {
+        RCLCPP_ERROR(get_logger(), "Non-finite velocity rejected; sending zero");
+        AddTaskMessages(kStop);
         return;
     }
-
-    connected_ = true;
-    velocity_sub_ = create_subscription<geometry_msgs::msg::Twist>(
-        command_topic_, 1, [this](const geometry_msgs::msg::Twist &msg) { ReceiveVelocity(msg); });
-    RCLCPP_INFO(get_logger(), "Chassis TCP connected");
+    AddTaskMessages("/api/joy_control?angular_velocity=" + std::to_string(angle) +
+                    "&linear_velocity=" + std::to_string(velocity) + "\n");
 }
 
-void ChassisDriverNode::Disconnect(const char *reason)
+void ChassisDriverNode::KeyControlSubCallback(const geometry_msgs::msg::Twist::SharedPtr message)
 {
-    if (socket_ >= 0)
-    {
-        close(socket_);
-        socket_ = -1;
-    }
-
-    connected_ = false;
-    velocity_sub_.reset();
-    moving_ = false;
-    stop_pending_ = false;
-    command_time_ = {};
-    linear_ = 0.0;
-    angular_ = 0.0;
-    retry_after_ = Clock::now() + 1s;
-    RCLCPP_WARN(get_logger(), "Chassis TCP disconnected: %s", reason);
-}
-
-void ChassisDriverNode::UpdateVelocity(Clock::time_point now)
-{
-    // Consume any replies without treating their undocumented content as chassis feedback.
-    char reply[4096];
-    const auto received = recv(socket_, reply, sizeof(reply), MSG_DONTWAIT);
-    if (received == 0 || (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-    {
-        Disconnect("connection closed or read failed");
-        return;
-    }
-
-    const bool expired = now - command_time_ >= command_timeout_;
-    if (stop_pending_ || (moving_ && expired))
-    {
-        stop_pending_ = false;
-        moving_ = false;
-        if (!SendVelocity(0.0, 0.0))
-        {
-            Disconnect("stop send failed");
-        }
-        return;
-    }
-
-    if (!expired && (linear_ != 0.0 || angular_ != 0.0))
-    {
-        if (!SendVelocity(linear_, angular_))
-        {
-            Disconnect("velocity send failed");
-            return;
-        }
-        moving_ = true;
-    }
-}
-
-bool ChassisDriverNode::SendVelocity(double linear, double angular) const
-{
-    const auto message = "/api/joy_control?angular_velocity=" + std::to_string(angular) +
-        "&linear_velocity=" + std::to_string(linear);
-    // Preserve the existing wire format. Never append a new command after a partial send.
-    return send(socket_, message.data(), message.size(), MSG_NOSIGNAL) ==
-           static_cast<ssize_t>(message.size());
+    InvokeKeyControl(message->linear.x, message->angular.z);
 }
 }  // namespace ymrobot
 
-int main(int argc, char **argv)
+int main(int argc, char** argv)
 {
+    signal(SIGPIPE, SIG_IGN);
     rclcpp::init(argc, argv);
-    int result = 0;
-    try
-    {
-        rclcpp::spin(std::make_shared<ymrobot::ChassisDriverNode>());
-    }
-    catch (const std::exception &error)
-    {
-        RCLCPP_ERROR(rclcpp::get_logger("chassis_driver_node"), "%s", error.what());
-        result = 1;
-    }
+    auto node = std::make_shared<ymrobot::ChassisDriverNode>();
+    rclcpp::spin(node);
+    node.reset();
     rclcpp::shutdown();
-    return result;
+    return 0;
 }

@@ -1,13 +1,19 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <mutex>
 #include <string>
+#include <thread>
 
-#include <geometry_msgs/msg/twist.hpp>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <rclcpp/rclcpp.hpp>
-#include <std_msgs/msg/bool.hpp>
+#include <geometry_msgs/msg/twist.hpp>
 
-#include <netinet/in.h>
+#include <thread_safe_queue.hpp>
 
 namespace ymrobot
 {
@@ -15,35 +21,45 @@ class ChassisDriverNode : public rclcpp::Node
 {
 public:
     ChassisDriverNode();
-    ~ChassisDriverNode() override;
+    ~ChassisDriverNode();
 
 private:
-    using Clock = std::chrono::steady_clock;
+    void Init();
 
-    void ReceiveVelocity(const geometry_msgs::msg::Twist &msg);
-    void Update();
-    void UpdateConnection(Clock::time_point now);
-    void FinishConnection();
-    void Disconnect(const char *reason);
-    void UpdateVelocity(Clock::time_point now);
-    bool SendVelocity(double linear, double angular) const;
+    void InitParams();
+    void CreateSubAndPub();
 
-    sockaddr_in server_address_{};
-    std::string command_topic_;
-    int socket_ = -1;
-    bool connected_ = false;
-    Clock::time_point connect_deadline_{};
-    Clock::time_point retry_after_{};
+    bool InitTcpClient();
+    void CloseTcpClient();
 
-    double linear_ = 0.0;
-    double angular_ = 0.0;
-    Clock::time_point command_time_{};
-    Clock::duration command_timeout_{};
-    bool stop_pending_ = false;
-    bool moving_ = false;
+    void ChassisTaskProcessThread();
 
-    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr velocity_sub_;
-    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr connected_pub_;
-    rclcpp::TimerBase::SharedPtr timer_;
+    void KeyControlSubCallback(const geometry_msgs::msg::Twist::SharedPtr msg);
+
+    bool SendTcpMessage(const std::string &msg);
+    bool DrainTcpRecv();
+
+    void AddTaskMessages(const std::string &msg);
+    void InvokeKeyControl(const double &vel, const double &angle);
+
+private:
+    std::atomic_bool running_{true};
+
+    std::thread chassis_task_process_thread_;
+
+    std::mutex tcp_socket_mutex_;
+    int tcp_socket_fd_{-1};
+
+    std::mutex latest_cmd_mutex_;
+    std::string latest_cmd_;
+    bool has_latest_cmd_{false};
+    std::chrono::steady_clock::time_point latest_cmd_time_{};
+
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr key_vel_control_sub_{};
+
+    std::string server_address_;
+    int server_port_{31001};
+    double command_timeout_sec_{0.5};
+    std::string key_vel_move_base_topic_;
 };
 }  // namespace ymrobot

@@ -6,18 +6,34 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(ZeroMQ REQUIRED libzmq)
+
+# find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 
-add_executable(chassis_driver_node src/chassis_driver_node.cpp)
-target_include_directories(chassis_driver_node PRIVATE include/chassis_driver_node)
-ament_target_dependencies(chassis_driver_node rclcpp std_msgs geometry_msgs)
+#指定头文件目录
+# 添加头文件
+include_directories(
+  include
+)
+include_directories(
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/chassis_driver_node
+)
 
-install(TARGETS chassis_driver_node DESTINATION lib/${PROJECT_NAME})
-install(PROGRAMS scripts/chassis_motion_test DESTINATION lib/${PROJECT_NAME})
-install(FILES config/route.example.yaml DESTINATION share/${PROJECT_NAME}/config)
+add_executable(chassis_driver_node src/chassis_driver_node.cpp)
+ament_target_dependencies(chassis_driver_node rclcpp std_msgs  geometry_msgs)
+
+target_include_directories(chassis_driver_node PRIVATE ${ZeroMQ_INCLUDE_DIRS})
+target_link_libraries(chassis_driver_node ${ZeroMQ_LIBRARIES} ${YAML_CPP_LIBRARIES})
+
+install(TARGETS
+chassis_driver_node
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)

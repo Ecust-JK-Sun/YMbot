@@ -1,5 +1,6 @@
 from pathlib import Path
 import math
+import json
 import shutil
 import sys
 from datetime import datetime
@@ -25,13 +26,13 @@ DEFAULT_STATE_JOINTS = [
     "Left_Arm_Joint5",
     "Left_Arm_Joint6",
     "Left_Arm_Joint7",
-    # "Right_Arm_Joint1",
-    # "Right_Arm_Joint2",
-    # "Right_Arm_Joint3",
-    # "Right_Arm_Joint4",
-    # "Right_Arm_Joint5",
-    # "Right_Arm_Joint6",
-    # "Right_Arm_Joint7",
+    "Right_Arm_Joint1",
+    "Right_Arm_Joint2",
+    "Right_Arm_Joint3",
+    "Right_Arm_Joint4",
+    "Right_Arm_Joint5",
+    "Right_Arm_Joint6",
+    "Right_Arm_Joint7",
 ]
 
 DEFAULT_ACTION_JOINTS = DEFAULT_STATE_JOINTS.copy()
@@ -44,24 +45,25 @@ class RealLeRobotCollector(Node):
         self.declare_parameter("repo_id", "ymbot_real_vr")
         self.declare_parameter("root", "/home/ymzz/ymbot_lerobot_data")
         self.declare_parameter("task", "VR teleoperation")
-        self.declare_parameter("fps", 10)
+        self.declare_parameter("fps", 20)
         self.declare_parameter("image_size", 256)
+        self.declare_parameter("max_image_age_s", 0.2)
         self.declare_parameter("robot_type", "ymbot")
         self.declare_parameter("image_topic", "/top/top/color/image_raw")
         # self.declare_parameter("wrist_image_topic", "/left/left/color/image_rect_raw")
         self.declare_parameter("wrist_left_image_topic", "/left/left/color/image_rect_raw")
-        #self.declare_parameter("wrist_right_image_topic", "/right/right/color/image_rect_raw")
+        self.declare_parameter("wrist_right_image_topic", "/right/right/color/image_rect_raw")
         self.declare_parameter("joint_state_topic", "/joint_states")
         self.declare_parameter("hand_grasp_topic", "/hand_grasp")
         self.declare_parameter("record_command_topic", "/record_command")
         self.declare_parameter("state_joint_names", DEFAULT_STATE_JOINTS)
         self.declare_parameter("action_joint_names", DEFAULT_ACTION_JOINTS)
         self.declare_parameter("left_hand_grasp_index", 0)
-        #self.declare_parameter("right_hand_grasp_index", 1)
+        self.declare_parameter("right_hand_grasp_index", 1)
         self.declare_parameter("obj_init_dim", 9)
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("left_ee_frame", "Left_Arm_Link8")
-        #self.declare_parameter("right_ee_frame", "Right_Arm_Link8")
+        self.declare_parameter("right_ee_frame", "Right_Arm_Link8")
         # 数据集存在时的行为：默认加载已有数据集并继续追加 episode。
         # 只有在明确传参 overwrite_existing_dataset:=true 时，才会删除旧数据重新创建。
         self.declare_parameter("overwrite_existing_dataset", False)
@@ -76,15 +78,20 @@ class RealLeRobotCollector(Node):
         self.task = self.get_parameter("task").value
         self.fps = int(self.get_parameter("fps").value)
         self.image_size = int(self.get_parameter("image_size").value)
+        self.max_image_age_s = float(self.get_parameter("max_image_age_s").value)
+        if self.max_image_age_s <= 0:
+            raise ValueError("max_image_age_s must be positive")
+        self.image_seq = {"head": 0, "left": 0, "right": 0}
+        self.saved_image_seq = self.image_seq.copy()
         self.robot_type = self.get_parameter("robot_type").value
         self.state_joint_names = list(self.get_parameter("state_joint_names").value)
         self.action_joint_names = list(self.get_parameter("action_joint_names").value)
         self.left_hand_grasp_index = int(self.get_parameter("left_hand_grasp_index").value)
-        #self.right_hand_grasp_index = int(self.get_parameter("right_hand_grasp_index").value)
+        self.right_hand_grasp_index = int(self.get_parameter("right_hand_grasp_index").value)
         self.obj_init_dim = int(self.get_parameter("obj_init_dim").value)
         self.base_frame = self.get_parameter("base_frame").value
         self.left_ee_frame = self.get_parameter("left_ee_frame").value
-        #self.right_ee_frame = self.get_parameter("right_ee_frame").value
+        self.right_ee_frame = self.get_parameter("right_ee_frame").value
         self.overwrite_existing_dataset = bool(
             self.get_parameter("overwrite_existing_dataset").value
         )
@@ -92,10 +99,10 @@ class RealLeRobotCollector(Node):
 
         self.latest_image = None
         self.latest_left_wrist_image = None
-        #self.latest_right_wrist_image = None
+        self.latest_right_wrist_image = None
         self.latest_image_time = None
         self.latest_left_wrist_image_time = None
-        #self.latest_right_wrist_image_time = None
+        self.latest_right_wrist_image_time = None
         self.latest_joint_positions = {}
         self.latest_grasp = []
         self.dataset = None
@@ -103,6 +110,9 @@ class RealLeRobotCollector(Node):
         self.dataset_ready = False
         self.dataset_error = None
         self.recording = False
+        self.last_not_recording_log_time = None
+        self.collection_stats = None
+        self.last_camera_issues = {}
         self.frames_in_episode = 0
         self.saved_episodes = 0
         self.discarded_episodes = 0
@@ -112,7 +122,7 @@ class RealLeRobotCollector(Node):
         self.current_dataset_root = None
 
         self.latest_left_ee_state = None
-        #self.latest_right_ee_state = None
+        self.latest_right_ee_state = None
         self.start_time = 0
         self.end_time = 0
 
@@ -135,12 +145,12 @@ class RealLeRobotCollector(Node):
             10,
         )
 
-        # self.create_subscription(
-        #     Image,
-        #     self.get_parameter("wrist_right_image_topic").value,
-        #     self._right_wrist_image_cb,
-        #     10,
-        # )
+        self.create_subscription(
+            Image,
+            self.get_parameter("wrist_right_image_topic").value,
+            self._right_wrist_image_cb,
+            10,
+        )
         self.create_subscription(
             JointState,
             self.get_parameter("joint_state_topic").value,
@@ -220,15 +230,14 @@ class RealLeRobotCollector(Node):
                 "shape": (self.image_size, self.image_size, 3),
                 "names": ["height", "width", "channels"],
             },
-            # "observation.right_wrist_image": {
-            #     "dtype": "image",
-            #     "shape": (self.image_size, self.image_size, 3),
-            #     "names": ["height", "width", "channels"],
-            # },
+            "observation.right_wrist_image": {
+                "dtype": "image",
+                "shape": (self.image_size, self.image_size, 3),
+                "names": ["height", "width", "channels"],
+            },
             "observation.state": {
                 "dtype": "float32",
-                #"shape": (12,),
-                "shape": (6,),
+                "shape": (12,),
                 "names": [
                     "left_x",
                     "left_y",
@@ -236,18 +245,17 @@ class RealLeRobotCollector(Node):
                     "left_roll",
                     "left_pitch",
                     "left_yaw",
-                    # "right_x",
-                    # "right_y",
-                    # "right_z",
-                    # "right_roll",
-                    # "right_pitch",
-                    # "right_yaw",
+                    "right_x",
+                    "right_y",
+                    "right_z",
+                    "right_roll",
+                    "right_pitch",
+                    "right_yaw",
                 ],
             },
             "action": {
                 "dtype": "float32",
-                #"shape": (len(self.action_joint_names)+2,),
-                "shape": (len(self.action_joint_names)+1,),
+                "shape": (len(self.action_joint_names) + 2,),
                 "names": ["action"],
             },
             "obj_init": {
@@ -326,6 +334,8 @@ class RealLeRobotCollector(Node):
 
         try:
             self.dataset = LeRobotDataset(self.repo_id, root=str(self.root))
+            if self.dataset.image_writer is None:
+                self.dataset.start_image_writer(num_processes=0, num_threads=4)
             self.dataset_ready = True
             self.get_logger().info(
                 f"Loaded existing LeRobot dataset and will append episodes: {self.root}"
@@ -419,8 +429,149 @@ class RealLeRobotCollector(Node):
         if not self._has_required_inputs():
             self.get_logger().warn("Start requested, but image/joint inputs are not ready yet.")
         self.frames_in_episode = 0
+        self._reset_collection_stats()
         self.recording = True
         self.get_logger().info("Recording START")
+
+    def _reset_collection_stats(self):
+        self.collection_stats = {
+            "started_at": time.monotonic(),
+            "run_id": datetime.now().strftime("%Y%m%d_%H%M%S_%f"),
+            "timer_times_s": [],
+            "sample_times_s": [],
+            "add_frame_times_s": [],
+            "input_skip_ticks": 0,
+            "camera_skip_ticks": 0,
+            "other_input_skip_ticks": 0,
+            "tf_skip_ticks": 0,
+            "camera_skip_reasons": {
+                name: {"never_received": 0, "stale": 0, "no_new_frame": 0}
+                for name in ("head", "left", "right")
+            },
+            "cameras": {
+                name: {
+                    "processed_callbacks": 0,
+                    "first_callback_s": None,
+                    "last_callback_s": None,
+                    "max_callback_gap_s": None,
+                    "callback_gaps_over_100ms": 0,
+                    "last_header_ns": None,
+                    "max_header_gap_s": None,
+                    "nonincreasing_headers": 0,
+                }
+                for name in ("head", "left", "right")
+            },
+        }
+
+    def _note_image_receipt(self, name, msg, received_at):
+        if not self.recording or self.collection_stats is None:
+            return
+        camera = self.collection_stats["cameras"][name]
+        relative_at = received_at - self.collection_stats["started_at"]
+        header_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        if camera["last_callback_s"] is not None:
+            gap = relative_at - camera["last_callback_s"]
+            camera["max_callback_gap_s"] = max(camera["max_callback_gap_s"] or 0.0, gap)
+            camera["callback_gaps_over_100ms"] += int(gap > 0.1)
+            header_gap = (header_ns - camera["last_header_ns"]) / 1e9
+            camera["max_header_gap_s"] = max(camera["max_header_gap_s"] or 0.0, header_gap)
+            camera["nonincreasing_headers"] += int(header_gap <= 0)
+        else:
+            camera["first_callback_s"] = relative_at
+        camera["processed_callbacks"] += 1
+        camera["last_callback_s"] = relative_at
+        camera["last_header_ns"] = header_ns
+
+    def _finish_collection_stats(self, stopped_at):
+        stats = self.collection_stats
+        if stats is None:
+            return
+        duration = max(0.0, stopped_at - stats["started_at"])
+        expected = duration * self.fps
+        period = 1.0 / self.fps
+
+        def interval_summary(times):
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            return {
+                "mean_gap_s": sum(gaps) / len(gaps) if gaps else None,
+                "max_gap_s": max(gaps) if gaps else None,
+                "gaps_over_1_5_periods": sum(gap > 1.5 * period for gap in gaps),
+            }
+
+        samples = stats["sample_times_s"]
+        actual = self.frames_in_episode
+        add_times = stats["add_frame_times_s"]
+        report = {
+            "run_id": stats["run_id"],
+            "note": "Collected samples before save/discard, not confirmed persisted frames. "
+                    "Expected count has timer boundary error; count deficit is not camera frame loss. "
+                    "Header gaps alone cannot locate frame loss. Times use monotonic callback/sample clocks.",
+            "duration_s": duration,
+            "target_fps": self.fps,
+            "expected_samples_approx": expected,
+            "collected_samples": actual,
+            "count_deficit_approx": max(0.0, expected - actual),
+            "actual_collection_hz": actual / duration if duration > 0 else 0.0,
+            "timer_ticks": len(stats["timer_times_s"]),
+            "timer_intervals": interval_summary(stats["timer_times_s"]),
+            "sample_intervals": interval_summary(samples),
+            "first_sample_delay_s": samples[0] if samples else None,
+            "last_sample_to_stop_s": duration - samples[-1] if samples else None,
+            "input_skip_ticks": stats["input_skip_ticks"],
+            "camera_skip_ticks": stats["camera_skip_ticks"],
+            "other_input_skip_ticks": stats["other_input_skip_ticks"],
+            "tf_skip_ticks": stats["tf_skip_ticks"],
+            "camera_skip_reasons": stats["camera_skip_reasons"],
+            "add_frame_mean_s": sum(add_times) / len(add_times) if add_times else None,
+            "add_frame_max_s": max(add_times) if add_times else None,
+            "add_frame_over_period": sum(value > period for value in add_times),
+            "sample_times_s": samples,
+            "timer_times_s": stats["timer_times_s"],
+            "cameras": {},
+        }
+        for name, values in stats["cameras"].items():
+            camera = {key: value for key, value in values.items() if key != "last_header_ns"}
+            span = ((camera["last_callback_s"] - camera["first_callback_s"])
+                    if camera["processed_callbacks"] >= 2 else 0.0)
+            camera["callback_rate_hz"] = ((camera["processed_callbacks"] - 1) / span
+                                          if span > 0 else None)
+            camera["silence_at_stop_s"] = (duration - camera["last_callback_s"]
+                                            if camera["last_callback_s"] is not None else None)
+            report["cameras"][name] = camera
+
+        self.get_logger().info(
+            f"[collection summary] duration={duration:.3f}s, target={self.fps}Hz, "
+            f"expected~={expected:.1f}, collected={actual}, "
+            f"deficit~={report['count_deficit_approx']:.1f}, "
+            f"actual_rate={report['actual_collection_hz']:.3f}Hz, "
+            f"timer_ticks={report['timer_ticks']}"
+        )
+        self.get_logger().info(
+            f"[collection skips] camera={stats['camera_skip_ticks']}, "
+            f"other_input={stats['other_input_skip_ticks']}, TF={stats['tf_skip_ticks']}; "
+            f"sample_intervals={report['sample_intervals']}; "
+            f"timer_intervals={report['timer_intervals']}; "
+            f"add_frame_max_s={report['add_frame_max_s']}"
+        )
+        for name, camera in report["cameras"].items():
+            self.get_logger().info(
+                f"[camera {name}] callbacks={camera['processed_callbacks']}, "
+                f"rate_hz={camera['callback_rate_hz']}, "
+                f"max_callback_gap_s={camera['max_callback_gap_s']}, "
+                f"max_header_gap_s={camera['max_header_gap_s']}, "
+                f"silence_at_stop_s={camera['silence_at_stop_s']}, "
+                f"skip_reasons={stats['camera_skip_reasons'][name]}"
+            )
+        # Report writing occurs after the recording end time, before save/discard.
+        try:
+            folder = self.root / "collection_stats"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{stats['run_id']}.json"
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            self.get_logger().info(f"Collection statistics written to {path}")
+        except Exception as exc:
+            self.get_logger().error(f"Failed to write collection statistics: {exc}")
 
     def _ask_save_episode_interactive(self):
         while True:
@@ -442,12 +593,14 @@ class RealLeRobotCollector(Node):
         if not self.recording:
             self.get_logger().warn("Stop requested, but collector is not recording.")
             return
+        stopped_at = time.monotonic()
         self.recording = False
+        self._finish_collection_stats(stopped_at)
         if self.dataset is None:
             return
 
         if self.frames_in_episode <= 0:
-            self.dataset.clear_episode_buffer()
+            self._clear_current_episode_buffer()
             self.get_logger().warn("Recording STOP, but no frames were collected. Episode discarded.")
             self.frames_in_episode = 0
             return
@@ -480,6 +633,12 @@ class RealLeRobotCollector(Node):
             return
         self._finalize_current_episode(save=save)
 
+    def _clear_current_episode_buffer(self):
+        # Loading an existing dataset leaves the buffer unset until add_frame().
+        # A recording with no valid samples therefore has nothing to clear.
+        if self.dataset.episode_buffer is not None:
+            self.dataset.clear_episode_buffer()
+
     def _finalize_current_episode(self, save):
         if self.dataset is None:
             self.get_logger().warn("No dataset is available for saving/discarding.")
@@ -496,7 +655,7 @@ class RealLeRobotCollector(Node):
                 f"Episode saved. saved_episodes={self.saved_episodes}, frames={frames}."
             )
         else:
-            self.dataset.clear_episode_buffer()
+            self._clear_current_episode_buffer()
             self.discarded_episodes += 1
             self.get_logger().info(
                 f"Episode discarded. discarded_episodes={self.discarded_episodes}, frames={frames}."
@@ -509,62 +668,49 @@ class RealLeRobotCollector(Node):
 
     def _record_tick(self):
         if not self.recording:
-            print("not self.recording", flush=True)
+            now = time.monotonic()
+            if (self.last_not_recording_log_time is None
+                    or now - self.last_not_recording_log_time >= 1.0):
+                print("not self.recording", flush=True)
+                self.last_not_recording_log_time = now
             return
 
+        tick_at = time.monotonic()
+        stats = self.collection_stats
+        stats["timer_times_s"].append(tick_at - stats["started_at"])
         if not self._has_required_inputs():
+            stats["input_skip_ticks"] += 1
+            if self.last_camera_issues:
+                stats["camera_skip_ticks"] += 1
+                for name, reason in self.last_camera_issues.items():
+                    stats["camera_skip_reasons"][name][reason] += 1
+            else:
+                stats["other_input_skip_ticks"] += 1
             print("not has required inputs ", flush=True)
             return
 
-        # self.latest_left_ee_state = self._lookup_ee_state(self.left_ee_frame)
-        # self.latest_right_ee_state = self._lookup_ee_state(self.right_ee_frame)
-        # left_ee_state = self.latest_left_ee_state
-        # right_ee_state = self.latest_right_ee_state
-
-        # if left_ee_state is None or right_ee_state is None:
-        #     print("left_ee_state is None", flush=True)
-
-        #     return
-
-        # state = np.concatenate((left_ee_state, right_ee_state), axis=0).astype(np.float32)
-
         self.latest_left_ee_state = self._lookup_ee_state(self.left_ee_frame)
+        self.latest_right_ee_state = self._lookup_ee_state(self.right_ee_frame)
         left_ee_state = self.latest_left_ee_state
+        right_ee_state = self.latest_right_ee_state
 
-        if left_ee_state is None:
-            print("left_ee_state is None", flush=True)
+        if left_ee_state is None or right_ee_state is None:
+            stats["tf_skip_ticks"] += 1
+            print("left or right ee_state is None", flush=True)
             return
 
-        state = left_ee_state.astype(np.float32)
+        state = np.concatenate((left_ee_state, right_ee_state), axis=0).astype(np.float32)
 
-        # action_joints = self._joint_vector(self.action_joint_names)
-
-        # left_action_joints = action_joints[:7]
-        # right_action_joints = action_joints[7:]
-
-        # left_grasp = np.array(
-        #     [self._grasp_value(self.left_hand_grasp_index)],
-        #     dtype=np.float32,
-        # )
-
-        # right_grasp = np.array(
-        #     [self._grasp_value(self.right_hand_grasp_index)],
-        #     dtype=np.float32,
-        # )
-
-        # action = np.concatenate(
-        #     [
-        #         left_action_joints,
-        #         left_grasp,
-        #         right_action_joints,
-        #         right_grasp,
-        #     ]
-        # ).astype(np.float32)
-
-        left_action_joints = self._joint_vector(self.action_joint_names)
+        action_joints = self._joint_vector(self.action_joint_names)
+        left_action_joints = action_joints[:7]
+        right_action_joints = action_joints[7:]
 
         left_grasp = np.array(
             [self._grasp_value(self.left_hand_grasp_index)],
+            dtype=np.float32,
+        )
+        right_grasp = np.array(
+            [self._grasp_value(self.right_hand_grasp_index)],
             dtype=np.float32,
         )
 
@@ -572,56 +718,74 @@ class RealLeRobotCollector(Node):
             [
                 left_action_joints,
                 left_grasp,
+                right_action_joints,
+                right_grasp,
             ]
         ).astype(np.float32)
 
+        save_started = time.monotonic()
         self.dataset.add_frame(
             {
                 "observation.image": self.latest_image,
                 "observation.left_wrist_image": self.latest_left_wrist_image,
-                #"observation.right_wrist_image": self.latest_right_wrist_image,
+                "observation.right_wrist_image": self.latest_right_wrist_image,
                 "observation.state": state,
                 "action": action,
                 "obj_init": np.zeros(self.obj_init_dim, dtype=np.float32),
             },
             task=self.task,
         )
+        save_elapsed = time.monotonic() - save_started
+        stats["sample_times_s"].append(save_started - stats["started_at"])
+        stats["add_frame_times_s"].append(save_elapsed)
+        if save_elapsed > 1.0 / float(self.fps):
+            self.get_logger().warn(
+                f"add_frame slow: {save_elapsed:.3f}s, target period={1.0 / self.fps:.3f}s",
+                throttle_duration_sec=2.0,
+            )
         self.end_time = time.time()
         time_long = self.end_time - self.start_time
         print(f"time_long : {time_long}", flush=True)
         self.start_time = self.end_time
-        self.latest_image = None
-        self.latest_left_wrist_image = None
-       # self.latest_right_wrist_image = None
+        self.saved_image_seq = self.image_seq.copy()
         self.frames_in_episode += 1
 
-    # def _has_required_inputs(self):
-    #     # if (self.latest_image is None or
-    #     #     self.latest_left_wrist_image is None or
-    #     #     self.latest_right_wrist_image is None):
-    #     #     return False
-
-    #     if self.latest_image is None or self.latest_left_wrist_image is None:
-    #        return False
-    
-    #     for name in self.action_joint_names:
-    #         if name not in self.latest_joint_positions:
-    #             return False
-    #     return True
-
     def _has_required_inputs(self):
-        if self.latest_image is None:
-            print("[no inputs] missing: latest_image / 头部相机图像")
-            return False
-
-        if self.latest_left_wrist_image is None:
-            print("[no inputs] missing: latest_left_wrist_image / 左腕相机图像")
+        self.last_camera_issues = {}
+        now = time.monotonic()
+        cameras = (
+            ("head", self.latest_image, self.latest_image_time),
+            ("left", self.latest_left_wrist_image, self.latest_left_wrist_image_time),
+            ("right", self.latest_right_wrist_image, self.latest_right_wrist_image_time),
+        )
+        problems = []
+        for name, image, received_at in cameras:
+            if image is None or received_at is None:
+                problems.append(f"{name}: never received")
+                self.last_camera_issues[name] = "never_received"
+                continue
+            age = now - received_at
+            if age > self.max_image_age_s:
+                problems.append(f"{name}: stale, callback_age={age:.3f}s")
+                self.last_camera_issues[name] = "stale"
+            elif self.image_seq[name] <= self.saved_image_seq[name]:
+                problems.append(f"{name}: no new processed frame, callback_age={age:.3f}s")
+                self.last_camera_issues[name] = "no_new_frame"
+        if problems:
+            self.get_logger().warn(
+                "Skip sample: " + "; ".join(problems),
+                throttle_duration_sec=2.0,
+            )
             return False
 
         for name in self.action_joint_names:
             if name not in self.latest_joint_positions:
                 print(f"[no inputs] missing joint_position: {name}")
                 return False
+
+        if len(self.latest_grasp) <= max(self.left_hand_grasp_index, self.right_hand_grasp_index):
+            print("[no inputs] missing: left/right hand grasp values")
+            return False
 
         return True
 
@@ -679,13 +843,25 @@ class RealLeRobotCollector(Node):
             self.get_logger().warn(f"Failed to lookup TF {self.base_frame} -> {ee_frame}: {e}")
             return None
     def _image_cb(self, msg):
+        received_at = time.monotonic()
         self.latest_image = self._ros_image_to_rgb(msg)
+        self.latest_image_time = received_at
+        self.image_seq["head"] += 1
+        self._note_image_receipt("head", msg, received_at)
 
     def _left_wrist_image_cb(self, msg):
+        received_at = time.monotonic()
         self.latest_left_wrist_image = self._ros_image_to_rgb(msg)
+        self.latest_left_wrist_image_time = received_at
+        self.image_seq["left"] += 1
+        self._note_image_receipt("left", msg, received_at)
 
-    # def _right_wrist_image_cb(self, msg):
-    #     self.latest_right_wrist_image = self._ros_image_to_rgb(msg)
+    def _right_wrist_image_cb(self, msg):
+        received_at = time.monotonic()
+        self.latest_right_wrist_image = self._ros_image_to_rgb(msg)
+        self.latest_right_wrist_image_time = received_at
+        self.image_seq["right"] += 1
+        self._note_image_receipt("right", msg, received_at)
 
     def _joint_state_cb(self, msg):
         for name, position in zip(msg.name, msg.position):
